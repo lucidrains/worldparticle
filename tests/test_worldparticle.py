@@ -51,6 +51,20 @@ def test_merge_tokens(
     assert weights_out[0, 0] == 1.
     assert weights_out[0, 1] == 0.
 
+    # padded src tokens must not affect valid merges
+
+    tokens = torch.randn(2, 8, 16)
+    pos = torch.randn(2, 8, 3) if has_pos else None
+    lens = torch.tensor((8, 4))
+    out1 = merge_tokens(tokens, pos, lens = lens)
+
+    tokens_mod = tokens.clone()
+    tokens_mod[1, 4:] = tokens[1, 1] * 100.
+    out2 = merge_tokens(tokens_mod, pos, lens = lens)
+
+    assert torch.equal(out1.lens, out2.lens)
+    assert torch.allclose(out1.tokens[1, :out1.lens[1]], out2.tokens[1, :out2.lens[1]])
+
 @param('film_context_with_weights', (False, True))
 @param('variable_length', (False, True))
 def test_corrector(film_context_with_weights, variable_length):
@@ -58,9 +72,7 @@ def test_corrector(film_context_with_weights, variable_length):
         dim = 16,
         enc_depth = 2,
         dec_depth = 2,
-        enc_dim_head = 6,
         enc_heads = 2,
-        dec_dim_head = 6,
         dec_heads = 2,
         film_context_with_weights = film_context_with_weights,
     )
@@ -73,6 +85,12 @@ def test_corrector(film_context_with_weights, variable_length):
 
     assert pos_delta.shape == (2, 63, 3)
     assert vel_delta.shape == (2, 63, 3)
+
+    pos_shift, _, _ = corrector(tokens, pos = pos + torch.tensor([11., -4., 7.]), lens = lens)
+    assert torch.allclose(pos_delta[0], pos_shift[0], atol = 1e-5)
+
+    (pos_delta.sum() + vel_delta.sum()).backward()
+    assert all(p.grad is not None for p in corrector.parameters())
 
 def test_predictor():
     from worldparticle.worldparticle import ParticlePredictor
@@ -212,6 +230,19 @@ def test_dynamic_neighbor_derivation():
     # Ensure gradients flow
     loss = tokens.mean()
     loss.backward()
+
+    # zero boundary neighbors within radius
+    tokens_far = tokenizer(pos = pos, vel = vel, attrs = attrs, boundary_pos = boundary_pos + 100., boundary_attrs = boundary_attrs)
+    assert tokens_far.shape == (b, n, dim)
+    tokens_far.mean().backward()
+
+    # padded particles must not enter valid spatial neighborhoods
+    lens = torch.tensor((10, 5))
+    t1 = tokenizer(pos = pos, vel = vel, attrs = attrs, lens = lens)
+    pos_mod, vel_mod = pos.clone(), vel.clone()
+    pos_mod[1, 5:], vel_mod[1, 5:] = pos[1, 0], 1000.
+    t2 = tokenizer(pos = pos_mod, vel = vel_mod, attrs = attrs, lens = lens)
+    assert torch.allclose(t1[1, :5], t2[1, :5], atol = 1e-5)
 
 def test_merge_tokens_tie_break_mass_conservation():
     tokens = torch.randn(2, 64, 16)
@@ -379,21 +410,24 @@ def test_variable_length_loss():
     )
     
     # Change padded elements for the second item
+    pos_mod, vel_mod, tokens_mod = pos.clone(), vel.clone(), tokens.clone()
+    pos_mod[1, 5:], vel_mod[1, 5:], tokens_mod[1, :, 5:] = 1000., 1000., 1000.
+
     target_pos_mod = target_pos.clone()
     target_pos_mod[1, :, 5:] = 1000.
-    
+
     target_vel_mod = target_vel.clone()
     target_vel_mod[1, :, 5:] = 1000.
-    
+
     loss2, _ = model(
-        pos = pos,
-        vel = vel,
-        tokens = tokens,
+        pos = pos_mod,
+        vel = vel_mod,
+        tokens = tokens_mod,
         mass = mass,
         forces = forces,
         lens = lens,
         target_pos = target_pos_mod,
         target_vel = target_vel_mod
     )
-    
-    assert torch.allclose(loss1, loss2), "Loss should ignore masked target tokens"
+
+    assert torch.allclose(loss1, loss2, atol = 1e-5), "Loss should ignore masked inputs and targets"

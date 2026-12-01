@@ -3,25 +3,27 @@ from collections import namedtuple
 
 import torch
 from torch import nn
-from torch import cat, is_tensor, stack, Tensor, tensor
-from torch.nn import Linear, Module, ModuleList, RMSNorm, Sequential, Parameter
+from torch import cat, stack, tensor
+from torch.nn import LayerNorm, Linear, Module, ModuleList, RMSNorm, Sequential, Parameter
 import torch.nn.functional as F
 
 import einx
-from einops import rearrange, einsum
+from einops import rearrange, repeat, einsum
 from einops.layers.torch import Rearrange
 
 from x_mlps_pytorch import create_mlp
 
 from torch_einops_utils import (
+    batched_index_select,
     pad_right_ndim_to,
-    pad_right_ndim_to_and_expand_as,
     pad_right_at_dim,
     pad_sequence,
     maybe,
     lens_to_mask,
     masked_mean,
+    resolve_modules,
 )
+from torch_einops_utils.shape import shape, size, is_shape
 
 # helpers
 
@@ -46,38 +48,42 @@ def is_odd(n):
 def l2norm(t):
     return F.normalize(t, dim = -1)
 
-def gather_vectors(src, indices, dim = 1):
-    expanded_indices = pad_right_ndim_to_and_expand_as(indices, src)
-    return src.gather(dim, expanded_indices)
-
-def gather_neighbors(
-    src,        # (b n d)
-    indices     # (b m k)
-):              # -> (b m k d)
-    b = src.shape[0]
-    batch_seq = torch.arange(b, device = src.device)
-    batch_indices = pad_right_ndim_to(batch_seq, indices.ndim)
-    return src[batch_indices, indices]
-
 def derive_neighbors_from_radius(
     pos_y,                  # (b m d)
     pos_x,                  # (b n d)
     r,
-    max_num_neighbors
+    max_num_neighbors,
+    mask_x = None,          # (b n)
+    mask_y = None           # (b m)
 ):                          # -> (b m k), (b m k)
     try:
         from torch_cluster import radius
     except ImportError:
         raise ImportError('torch-cluster must be installed to derive neighbors dynamically. Install with: pip install torch-cluster')
 
-    b, m, device = *pos_y.shape[:2], pos_y.device
-    _, n = pos_x.shape[:2]
+    b, m = shape(pos_y, '[b m] d')
+    n = size(pos_x, 'b [n] d', b = b)
+    device = pos_y.device
 
-    pos_y_flat = rearrange(pos_y, 'b m d -> (b m) d')
-    pos_x_flat = rearrange(pos_x, 'b n d -> (b n) d')
+    empty_out = pos_y.new_zeros(b, m, 0, dtype = torch.long), pos_y.new_zeros(b, m, 0, dtype = torch.bool)
 
-    batch_y = torch.arange(b, device = device).repeat_interleave(m)
-    batch_x = torch.arange(b, device = device).repeat_interleave(n)
+    def flatten_valid(pos, mask):
+        num_pts = size(pos, 'b [n] d')
+        pos_flat = rearrange(pos.detach(), 'b n d -> (b n) d')
+        batch_ids = repeat(torch.arange(b, device = device), 'b -> (b n)', n = num_pts)
+        orig_ids = torch.arange(b * num_pts, device = device)
+
+        if not exists(mask):
+            return pos_flat, batch_ids, orig_ids
+
+        valid = rearrange(mask, 'b n -> (b n)')
+        return pos_flat[valid], batch_ids[valid], orig_ids[valid]
+
+    pos_x_flat, batch_x, orig_x = flatten_valid(pos_x, mask_x)
+    pos_y_flat, batch_y, orig_y = flatten_valid(pos_y, mask_y)
+
+    if pos_x_flat.numel() == 0 or pos_y_flat.numel() == 0:
+        return empty_out
 
     edge_index = radius(
         pos_x_flat,
@@ -88,18 +94,19 @@ def derive_neighbors_from_radius(
         max_num_neighbors = max_num_neighbors
     )
 
-    dst_indices, src_indices = edge_index[0], edge_index[1]
+    dst_indices, src_indices = edge_index
+
+    if dst_indices.numel() == 0:
+        return empty_out
+
+    dst_indices = orig_y[dst_indices]
+    src_indices = orig_x[src_indices] % n
 
     dst_indices, perm = dst_indices.sort()
     src_indices = src_indices[perm]
 
-    src_indices = src_indices % n
-
     counts = torch.bincount(dst_indices, minlength = b * m)
     max_k = min(int(counts.max().item()), max_num_neighbors)
-
-    if max_k == 0:
-        return pos_y.new_zeros(b, m, 0, dtype = torch.long), pos_y.new_zeros(b, m, 0, dtype = torch.bool)
 
     mask = lens_to_mask(counts, max_len = max_k)
 
@@ -122,7 +129,7 @@ class AxialRotaryEmbeddings(Module):
         super().__init__()
         assert divisible_by(dim, 6), f'{dim} must be divisible by 6'
         inv_freq = omega ** (-torch.arange(0, dim, 6).float() / dim)
-        self.register_buffer('inv_freq', inv_freq)
+        self.register_buffer('inv_freq', inv_freq, persistent = False)
 
     @property
     def device(self):
@@ -132,16 +139,19 @@ class AxialRotaryEmbeddings(Module):
         self,
         pos, # (... 3)
     ):
-        freqs = einsum(pos, self.inv_freq, '... p, f -> ... p f')
-        freqs = rearrange(freqs, 'b ... p f -> b 1 ... (p f)')
-        return cat((freqs, freqs), dim = -1)
+        freqs = einsum(pos.type_as(self.inv_freq), self.inv_freq, '... p, f -> ... p f')
+        return repeat(freqs, 'b ... p f -> b 1 ... (p f r)', r = 2)
 
 def rotate_half(x):
-    x1, x2 = x.chunk(2, dim = -1)
-    return cat((-x2, x1), dim = -1)
+    x = rearrange(x, '... (d r) -> ... d r', r = 2)
+    x1, x2 = x.unbind(dim = -1)
+    x = stack((-x2, x1), dim = -1)
+    return rearrange(x, '... d r -> ... (d r)')
 
 def apply_rotary_pos_emb(pos, t):
-    return t * pos.cos() + rotate_half(t) * pos.sin()
+    dtype = t.dtype
+    t = t.type_as(pos)
+    return (t * pos.cos() + rotate_half(t) * pos.sin()).to(dtype)
 
 # proposed token merging algorithm in section 3.2
 
@@ -154,7 +164,8 @@ def merge_tokens(
     lens = None,    # (b)
     tie_break_duplicate_matches = True,
 ):
-    batch, seq_len, device = *tokens.shape[:2], tokens.device
+    batch, seq_len = shape(tokens, '[b n] d')
+    device = tokens.device
 
     if not exists(lens):
         lens = torch.full((batch,), seq_len, device = device)
@@ -167,13 +178,13 @@ def merge_tokens(
         weights = maybe(pad_right_at_dim)(weights, 1)
         pos = maybe(pad_right_at_dim)(pos, 1, dim = 1)
 
-    even_seq_len = tokens.shape[1]
+    even_seq_len = size(tokens, 'b [n] d')
 
     # mask
 
     mask = lens_to_mask(lens, even_seq_len)
 
-    weights = default(weights, 1.) * mask.float()
+    weights = default(weights, 1.) * mask.to(tokens.dtype)
 
     # do the split they propose, which is just every other index
 
@@ -187,83 +198,65 @@ def merge_tokens(
     # they do cosine sim as the distance measure for merging
 
     with torch.no_grad():
-
         sim = einsum(l2norm(src_tokens), l2norm(tgt_tokens), 'b i d, b j d -> b i j')
 
-        half_seq_len = even_seq_len // 2
-        eye = torch.eye(half_seq_len, device = device, dtype = torch.bool)
-
         mask_value = -torch.finfo(sim.dtype).max
-
-        sim = sim.masked_fill(eye, mask_value)
         sim = einx.where('b j, b i j,', tgt_mask, sim, mask_value)
 
         closest_match_index = sim.argmax(dim = -1) # (b i)
 
-    # they merge the tokens, but keep track of the weights / mass, or the number of tokens merged within the super token
-    # updates are weighted accordingly
+        match_mask = torch.zeros_like(sim, dtype = torch.bool)
+        match_mask.scatter_(-1, rearrange(closest_match_index, 'b i -> b i 1'), True)
 
-    weighted_src_tokens = einx.multiply('b n d, b n', src_tokens, src_weights)
-    weighted_tgt_tokens = einx.multiply('b n d, b n', tgt_tokens, tgt_weights)
+        # prevent padded tokens from participating before tie breaking
 
-    if exists(pos):
-        weighted_src_pos = einx.multiply('b n p, b n', src_pos, src_weights)
-        weighted_tgt_pos = einx.multiply('b n p, b n', tgt_pos, tgt_weights)
+        valid_pairs = rearrange(src_mask, 'b i -> b i 1') & rearrange(tgt_mask, 'b j -> b 1 j')
+        match_mask &= valid_pairs
 
-    match_mask = torch.zeros_like(sim, dtype = torch.bool).scatter_(-1, rearrange(closest_match_index, '... -> ... 1'), True)
+        # to prevent double merging, break ties by only allowing the highest similarity match to merge
 
-    # to prevent double merging, break ties by only allowing the highest similarity match to merge
+        if tie_break_duplicate_matches:
+            selected_sims = einx.where('b i j, b i j,', match_mask, sim, mask_value)
+            winning_src_index = selected_sims.argmax(dim = -2)
 
-    if tie_break_duplicate_matches:
-        selected_sims = einx.where('b i j, b i j,', match_mask, sim, mask_value)
-        winning_src_index = selected_sims.argmax(dim = -2)
-        match_mask &= torch.zeros_like(sim, dtype = torch.bool).scatter_(-2, rearrange(winning_src_index, 'b j -> b 1 j'), True)
+            win_mask = torch.zeros_like(sim, dtype = torch.bool)
+            win_mask.scatter_(-2, rearrange(winning_src_index, 'b j -> b 1 j'), True)
+            match_mask &= win_mask
 
-    # prevent padded tokens from participating
+        is_merged_src = match_mask.any(dim = -1)
+        is_merged_tgt = match_mask.any(dim = -2)
 
-    match_mask &= rearrange(src_mask, 'b i -> b i 1')
+    # weighted merge preserving token multiplicity / mass
 
-    is_merged_src = einx.any('b i j -> b i', match_mask)
-    is_merged_tgt = einx.any('b i j -> b j', match_mask)
+    matched_tgt_weights = batched_index_select(tgt_weights, closest_match_index)
+    matched_tgt_weights = einx.where('b n, b n,', is_merged_src, matched_tgt_weights, 0.)
 
-    match_index = match_mask.long().argmax(dim = -1)
+    merged_weights = src_weights + matched_tgt_weights
+    denom = merged_weights.clamp(min = 1e-5)
 
-    closest_tgt_tokens = gather_vectors(weighted_tgt_tokens, match_index)
-    closest_tgt_weights = gather_vectors(tgt_weights, match_index)
+    def weighted_merge(src, tgt):
+        matched_tgt = batched_index_select(tgt, closest_match_index)
+        weighted_sum = einx.multiply('b n d, b n', src, src_weights) + einx.multiply('b n d, b n', matched_tgt, matched_tgt_weights)
+        return einx.divide('b n d, b n', weighted_sum, denom)
 
-    closest_tgt_tokens = einx.where('b n, b n d,', is_merged_src, closest_tgt_tokens, 0.)
-    closest_tgt_weights = einx.where('b n, b n,', is_merged_src, closest_tgt_weights, 0.)
-
-    merged_weighted_tokens = weighted_src_tokens + closest_tgt_tokens
-    merged_weights = src_weights + closest_tgt_weights
-    merged_tokens = einx.divide('b n d, b n', merged_weighted_tokens, merged_weights.clamp(min = 1e-5))
-
-    if exists(pos):
-        closest_tgt_pos = gather_vectors(weighted_tgt_pos, match_index)
-        closest_tgt_pos = einx.where('b n, b n p,', is_merged_src, closest_tgt_pos, 0.)
-
-        merged_weighted_pos = weighted_src_pos + closest_tgt_pos
-        merged_pos = einx.divide('b n p, b n', merged_weighted_pos, merged_weights.clamp(min = 1e-5))
+    merged_tokens = weighted_merge(src_tokens, tgt_tokens)
+    merged_pos = weighted_merge(src_pos, tgt_pos) if exists(pos) else None
 
     # handle unmerged tokens
 
     tgt_mask_unmerged = tgt_mask & ~is_merged_tgt
 
     merged_lens_list = src_mask.sum(dim = -1).long().tolist()
-    unmerged_lens = tgt_mask_unmerged.sum(dim = -1).long()
-    unmerged_lens_list = unmerged_lens.tolist()
+    unmerged_lens_list = tgt_mask_unmerged.sum(dim = -1).long().tolist()
 
-    def pack_and_pad(merged_t, unmerged_t):
+    def pack_and_pad(merged_t, unmerged_t, return_lens = False):
         valid_merged = merged_t[src_mask].split(merged_lens_list)
         valid_unmerged = unmerged_t[tgt_mask_unmerged].split(unmerged_lens_list)
-        return pad_sequence([cat(t) for t in zip(valid_merged, valid_unmerged)], dim = 0)
+        return pad_sequence([cat(t) for t in zip(valid_merged, valid_unmerged)], dim = 0, return_lens = return_lens)
 
-    output_tokens = pack_and_pad(merged_tokens, tgt_tokens)
+    output_tokens, output_lens = pack_and_pad(merged_tokens, tgt_tokens, return_lens = True)
     output_weights = pack_and_pad(merged_weights, tgt_weights)
     output_pos = pack_and_pad(merged_pos, tgt_pos) if exists(pos) else None
-
-    half_orig_lens = (lens + 1) // 2
-    output_lens = unmerged_lens + half_orig_lens
 
     # return new tokens, weights, and the lengths
 
@@ -365,7 +358,7 @@ class FiLM(Module):
         self.norm = RMSNorm(dim, elementwise_affine = False)
 
         self.to_gamma_beta = Linear(dim_cond, dim * 2, bias = False)
-        torch.nn.init.zeros_(self.to_gamma_beta.weight)
+        nn.init.zeros_(self.to_gamma_beta.weight)
 
     def forward(
         self,
@@ -373,11 +366,8 @@ class FiLM(Module):
         cond
     ):
         normed = self.norm(tokens)
-
         gamma, beta = self.to_gamma_beta(cond).chunk(2, dim = -1)
-
-        scaled = einx.multiply('b n d, b n d', normed, gamma + 1.)
-        return einx.add('b n d, b n d', scaled, beta)
+        return normed * (gamma + 1.) + beta
 
 # classes
 
@@ -391,8 +381,8 @@ class ResidualDynamics(Module):
         super().__init__()
         dim_hidden = default(dim_hidden, dim)
 
-        self.net = nn.Sequential(
-            nn.LayerNorm(dim * 2),
+        self.net = Sequential(
+            LayerNorm(dim * 2),
             create_mlp(
                 dim_hidden,
                 depth = num_layers - 1,
@@ -403,7 +393,7 @@ class ResidualDynamics(Module):
 
         # zero init last linear layer
 
-        last_linear = last([m for m in last(self.net).modules() if isinstance(m, nn.Linear)])
+        _, last_linear = last(resolve_modules(self.net, Linear))
         nn.init.zeros_(last_linear.weight)
         nn.init.zeros_(last_linear.bias)
 
@@ -423,9 +413,9 @@ class ParticleTransformerCorrector(Module):
         dim,
         enc_depth,
         dec_depth,
-        enc_dim_head = 64,
+        enc_dim_head = 72,
         enc_heads = 8,
-        dec_dim_head = 64,
+        dec_dim_head = 96,
         dec_heads = 8,
         ff_mult = 4,
         pred_dim_hidden = 512,
@@ -439,7 +429,9 @@ class ParticleTransformerCorrector(Module):
         self.dim = dim
 
         assert divisible_by(enc_dim_head, 6), f'enc_dim_head ({enc_dim_head}) must be divisible by 6 for 3d axial rotary embeddings'
-        self.axial_rotary_emb = AxialRotaryEmbeddings(enc_dim_head)
+        assert divisible_by(dec_dim_head, 6), f'dec_dim_head ({dec_dim_head}) must be divisible by 6 for 3d axial rotary embeddings'
+        self.enc_axial_rotary_emb = AxialRotaryEmbeddings(enc_dim_head)
+        self.dec_axial_rotary_emb = AxialRotaryEmbeddings(dec_dim_head)
 
         self.tie_break_duplicate_matches = tie_break_duplicate_matches
 
@@ -457,11 +449,13 @@ class ParticleTransformerCorrector(Module):
 
         # super token decoder - cross attention -> self attention -> feed forward
 
+        film_cond_dim = default(film_cond_dim, dim)
+
         self.dec_layers = ModuleList([])
 
         for _ in range(dec_depth):
             self.dec_layers.append(ModuleList([
-                RMSNorm(dim),
+                FiLM(dim, film_cond_dim) if film_context_with_weights else RMSNorm(dim),
                 RMSNorm(dim),
                 Attention(dim, dim_head = dec_dim_head, heads = dec_heads),
                 RMSNorm(dim),
@@ -475,16 +469,12 @@ class ParticleTransformerCorrector(Module):
         self.film_context_with_weights = film_context_with_weights
 
         if film_context_with_weights:
-            film_cond_dim = default(film_cond_dim, dim)
-
             self.weight_to_cond = Sequential(
                 Rearrange('... -> ... 1'),
                 Linear(1, film_cond_dim * 2),
                 SwiGLU(),
                 Linear(film_cond_dim, film_cond_dim)
             )
-
-            self.films = ModuleList([FiLM(dim, film_cond_dim) for _ in range(dec_depth)])
 
         # final norm and prediction head
 
@@ -508,19 +498,18 @@ class ParticleTransformerCorrector(Module):
 
         enc_tokens, enc_pos, enc_weights, enc_lens = tokens, pos, weights, lens
 
-        enc_intermediates = []
-
         for (
             attn_norm,
             attn,
             ff_norm,
             ff
         ) in self.enc_layers:
-            rotary_emb = self.axial_rotary_emb(enc_pos)
+            rotary_emb = self.enc_axial_rotary_emb(enc_pos)
+            enc_mask = maybe(lens_to_mask)(enc_lens, size(enc_tokens, 'b [n] d'))
 
             # self attention
 
-            enc_tokens = attn(attn_norm(enc_tokens), rotary_emb = rotary_emb) + enc_tokens
+            enc_tokens = attn(attn_norm(enc_tokens), context_mask = enc_mask, rotary_emb = rotary_emb) + enc_tokens
 
             # proposed token merging using cosine sim
 
@@ -536,37 +525,32 @@ class ParticleTransformerCorrector(Module):
 
             enc_tokens = ff(ff_norm(enc_tokens)) + enc_tokens
 
-            enc_intermediates.append((enc_tokens, enc_pos, enc_weights, enc_lens))
-
         # super token decoder
 
         dec_tokens = tokens
-        rotary_emb = self.axial_rotary_emb(pos)
+        dec_mask = maybe(lens_to_mask)(lens, size(tokens, 'b [n] d'))
+        rotary_emb = self.dec_axial_rotary_emb(pos)
 
         # the decoder attends to the final merged super particle tokens
 
-        layer_enc_tokens, layer_enc_pos, layer_enc_weights, layer_enc_lens = enc_intermediates[-1]
+        context_rotary_emb = self.dec_axial_rotary_emb(enc_pos)
+        context_mask = maybe(lens_to_mask)(enc_lens, size(enc_tokens, 'b [n] d'))
 
-        context_rotary_emb = self.axial_rotary_emb(layer_enc_pos)
-        context_mask = lens_to_mask(layer_enc_lens, layer_enc_tokens.shape[1])
+        if self.film_context_with_weights and len(self.dec_layers) > 0:
+            default_weights = context_mask.to(tokens.dtype) if exists(context_mask) else tokens.new_ones(*shape(enc_tokens, '[b n] d'))
+            context_cond = self.weight_to_cond(default(enc_weights, default_weights))
 
-        for ind, dec_layer in enumerate(self.dec_layers):
+        for (
+            cross_context_norm,
+            cross_norm,
+            cross_attn,
+            self_norm,
+            self_attn,
+            ff_norm,
+            ff
+        ) in self.dec_layers:
 
-            (
-                cross_context_norm,
-                cross_norm,
-                cross_attn,
-                self_norm,
-                self_attn,
-                ff_norm,
-                ff
-            ) = dec_layer
-
-            if self.film_context_with_weights:
-                context_cond = self.weight_to_cond(layer_enc_weights)
-                context = self.films[ind](layer_enc_tokens, context_cond)
-            else:
-                context = cross_context_norm(layer_enc_tokens)
+            context = cross_context_norm(enc_tokens, context_cond) if self.film_context_with_weights else cross_context_norm(enc_tokens)
 
             dec_tokens = cross_attn(
                 cross_norm(dec_tokens),
@@ -580,6 +564,7 @@ class ParticleTransformerCorrector(Module):
 
             dec_tokens = self_attn(
                 self_norm(dec_tokens),
+                context_mask = dec_mask,
                 rotary_emb = rotary_emb
             ) + dec_tokens
 
@@ -605,7 +590,7 @@ class ParticlePredictor(Module):
         delta_time = 1.
     ):
         super().__init__()
-        self.register_buffer('delta_time', tensor(delta_time))
+        self.register_buffer('delta_time', tensor(float(delta_time)))
 
     def forward(
         self,
@@ -621,7 +606,11 @@ class ParticlePredictor(Module):
         vel_pred = vel
 
         if exists(forces):
-            assert exists(mass)
+            assert exists(mass), 'mass must be provided when forces are given'
+
+            if is_shape(mass, 'b n 1'):
+                mass = rearrange(mass, 'b n 1 -> b n')
+
             accel = einx.divide('b n p, b n', forces, mass.clamp(min = 1e-8))
             vel_pred = vel_pred + dt * accel
 
@@ -651,17 +640,21 @@ class LearnableKernel3D(Module):
         features    # (b n k di)
     ):              # -> (b n k do)
 
-        b, n, k = rel_pos.shape[:3]
+        b, n, k = shape(rel_pos, '[b n k] 3')
 
-        grid = rearrange(rel_pos / self.radius, 'b n k c -> 1 1 1 (b n k) c')
+        if k == 0:
+            return features.new_zeros(b, n, 0, self.dim_out)
+
+        norm_rel_pos = rel_pos / self.radius
+        grid = rearrange(norm_rel_pos, 'b n k c -> 1 1 1 (b n k) c')
 
         weights = F.grid_sample(self.theta, grid, mode = 'bilinear', padding_mode = 'zeros', align_corners = True)
-        weights = rearrange(weights, '1 (i o) 1 1 p -> p i o', i = self.dim_in)
+        weights = rearrange(weights, '1 (i o) 1 1 (b n k) -> b n k i o', b = b, n = n, i = self.dim_in)
 
-        features = rearrange(features, 'b n k i -> (b n k) i')
-        out = einsum(features, weights, 'p i, p i o -> p o')
+        out = einsum(features, weights, 'b n k i, b n k i o -> b n k o')
 
-        return rearrange(out, '(b n k) o -> b n k o', b = b, n = n, k = k)
+        in_support = norm_rel_pos.pow(2).sum(dim = -1) <= (1. + 1e-6)
+        return einx.where('b n k, b n k o,', in_support, out, 0.)
 
 # particle tokenizer
 
@@ -699,6 +692,7 @@ class ParticleTokenizer(Module):
         vel,                        # (b, n, 3) - predicted velocities ṽ
         attrs = None,               # (b, n, ca) - per-particle attributes c
         pos_rest = None,            # (b, n, 3) - rest-pose positions x^0
+        lens = None,                # (b,) - valid particle counts
         spatial_indices = None,     # (b, n, ks) - spatial neighbor indices
         spatial_mask = None,        # (b, n, ks)
         boundary_pos = None,        # (b, m, 3) - boundary positions x^b
@@ -708,17 +702,17 @@ class ParticleTokenizer(Module):
         topo_indices = None,        # (b, n, kt) - topological neighbor indices
         topo_mask = None,           # (b, n, kt)
     ):
-        b, n, device = *pos.shape[:2], pos.device
+        b, n = shape(pos, '[b n] 3')
 
-        if exists(attrs):
-            attrs = pad_right_ndim_to(attrs, 3)
+        particle_mask = maybe(lens_to_mask)(lens, n)
 
-        if exists(boundary_attrs):
-            boundary_attrs = pad_right_ndim_to(boundary_attrs, 3)
-
-        attrs = default(attrs, pos.new_empty(b, n, 0))
+        attrs = default(maybe(pad_right_ndim_to)(attrs, 3), pos.new_empty(b, n, 0))
+        boundary_attrs = maybe(pad_right_ndim_to)(boundary_attrs, 3)
 
         def aggregate(kernel, rel_pos, features, mask = None):
+            if size(rel_pos, 'b n [k] 3') == 0:
+                return pos.new_zeros(b, n, kernel.dim_out)
+
             out = kernel(rel_pos, features)
             if exists(mask):
                 out = einx.multiply('b n k d, b n k', out, mask)
@@ -728,27 +722,20 @@ class ParticleTokenizer(Module):
 
         # spatial branch - particle-particle interactions
 
-        if not exists(spatial_indices) and exists(pos):
-            spatial_indices, spatial_mask = derive_neighbors_from_radius(pos, pos, self.kernel_spatial.radius, self.max_spatial_neighbors)
+        if not exists(spatial_indices):
+            spatial_indices, spatial_mask = derive_neighbors_from_radius(pos, pos, self.kernel_spatial.radius, self.max_spatial_neighbors, mask_x = particle_mask, mask_y = particle_mask)
 
-        if exists(spatial_indices):
-            pos_j   = gather_neighbors(pos, spatial_indices)
-            vel_j   = gather_neighbors(vel, spatial_indices)
-            attrs_j = gather_neighbors(attrs, spatial_indices)
-
-            spatial_agg = aggregate(self.kernel_spatial, pos_j - pos_i, cat((vel_j, attrs_j), dim = -1), spatial_mask)
-        else:
-            spatial_agg = pos.new_zeros(b, n, self.kernel_spatial.dim_out)
+        pos_j, vel_j, attrs_j = (batched_index_select(t, spatial_indices) for t in (pos, vel, attrs))
+        spatial_agg = aggregate(self.kernel_spatial, pos_j - pos_i, cat((vel_j, attrs_j), dim = -1), spatial_mask)
 
         # boundary branch - particle-boundary interactions
 
         if not exists(boundary_indices) and exists(boundary_pos):
-            boundary_indices, boundary_mask = derive_neighbors_from_radius(pos, boundary_pos, self.kernel_boundary.radius, self.max_boundary_neighbors)
+            boundary_indices, boundary_mask = derive_neighbors_from_radius(pos, boundary_pos, self.kernel_boundary.radius, self.max_boundary_neighbors, mask_y = particle_mask)
 
         if exists(boundary_indices) and exists(boundary_pos):
-            pos_j_b = gather_neighbors(boundary_pos, boundary_indices)
-
-            attrs_j_b = gather_neighbors(boundary_attrs, boundary_indices) if exists(boundary_attrs) else pos.new_ones(*boundary_indices.shape, 1)
+            pos_j_b = batched_index_select(boundary_pos, boundary_indices)
+            attrs_j_b = batched_index_select(boundary_attrs, boundary_indices) if exists(boundary_attrs) else pos.new_ones(*boundary_indices.shape, 1)
 
             boundary_agg = aggregate(self.kernel_boundary, pos_j_b - pos_i, attrs_j_b, boundary_mask)
         else:
@@ -757,13 +744,10 @@ class ParticleTokenizer(Module):
         # topology branch - rest-shape guided interactions
 
         if exists(topo_indices) and exists(pos_rest):
-            pos_j      = gather_neighbors(pos, topo_indices)
-            vel_j      = gather_neighbors(vel, topo_indices)
-            attrs_j    = gather_neighbors(attrs, topo_indices)
-            pos_rest_j = gather_neighbors(pos_rest, topo_indices)
+            pos_j, vel_j, attrs_j, pos_rest_j = (batched_index_select(t, topo_indices) for t in (pos, vel, attrs, pos_rest))
 
-            rel_pos_rest = einx.subtract('b n k d, b n d', pos_rest_j, pos_rest)
-            rel_pos_curr = einx.subtract('b n k d, b n d', pos_j, pos)
+            rel_pos_rest = pos_rest_j - rearrange(pos_rest, 'b n d -> b n 1 d')
+            rel_pos_curr = pos_j - pos_i
 
             topo_agg = aggregate(self.kernel_topo, rel_pos_rest, cat((vel_j, attrs_j, rel_pos_curr), dim = -1), topo_mask)
         else:
@@ -850,9 +834,6 @@ class WorldParticle(Module):
 
         # local functions
 
-        def is_tensor_with_time(t):
-            return is_tensor(t) and t.ndim == 4
-
         def to_iterable(t, has_time):
             if has_time:
                 return t.unbind(dim = 1)
@@ -860,18 +841,18 @@ class WorldParticle(Module):
                 return t
             return (t,) * num_steps
 
-        forces_has_time = is_tensor_with_time(forces)
-        tokens_has_time = not has_tokenizer and is_tensor_with_time(tokens)
+        forces_has_time = is_shape(forces, 'b t n 3')
+        tokens_has_time = not has_tokenizer and is_shape(tokens, 'b t n d')
 
         # auto-infer num steps
 
         if not exists(num_steps):
             if exists(target_pos):
-                num_steps = target_pos.shape[1] if is_tensor_with_time(target_pos) else 1
+                num_steps = size(target_pos, 'b [t] n 3') if is_shape(target_pos, 'b t n 3') else 1
             elif forces_has_time:
-                num_steps = forces.shape[1]
+                num_steps = size(forces, 'b [t] n 3')
             elif tokens_has_time:
-                num_steps = tokens.shape[1]
+                num_steps = size(tokens, 'b [t] n d')
             else:
                 num_steps = 1
             return_trajectory = (num_steps > 1) or return_initial_state
@@ -880,9 +861,34 @@ class WorldParticle(Module):
 
         forces = to_iterable(forces, forces_has_time)
         tokens = to_iterable(tokens, tokens_has_time)
+        target_pos_iter = to_iterable(target_pos, is_shape(target_pos, 'b t n 3'))
+        target_vel_iter = to_iterable(target_vel, is_shape(target_vel, 'b t n 3'))
 
-        target_pos_iter = to_iterable(target_pos, is_tensor_with_time(target_pos)) if exists(target_pos) else [None] * num_steps
-        target_vel_iter = to_iterable(target_vel, is_tensor_with_time(target_vel)) if exists(target_vel) else [None] * num_steps
+        # mask and tokenizer kwargs
+
+        mask = maybe(lens_to_mask)(lens, size(pos, 'b [n] 3'))
+
+        base_tokenizer_kwargs = dict(
+            attrs = attrs,
+            boundary_pos = boundary_pos,
+            boundary_attrs = boundary_attrs,
+            pos_rest = pos_rest,
+            topo_indices = topo_indices,
+            topo_mask = topo_mask
+        )
+
+        if exists(lens):
+            base_tokenizer_kwargs.update(lens = lens)
+
+        first_step_kwargs = dict(
+            spatial_indices = spatial_indices,
+            spatial_mask = spatial_mask,
+            boundary_indices = boundary_indices,
+            boundary_mask = boundary_mask
+        )
+
+        def masked_loss(loss_fn, pred, target):
+            return masked_mean(loss_fn(pred, target, reduction = 'none'), mask = mask, dim = (1, 2))
 
         # rollout
 
@@ -894,7 +900,7 @@ class WorldParticle(Module):
         total_vel_loss = self.zero
         total_latent_loss = self.zero
 
-        cum_loss = torch.zeros(pos.shape[0], device = pos.device)
+        cum_loss = pos.new_zeros(size(pos, '[b] n 3'))
         prev_hidden = None
 
         for ind, (step_forces, step_tokens, step_target_pos, step_target_vel) in enumerate(zip(forces, tokens, target_pos_iter, target_vel_iter)):
@@ -908,24 +914,8 @@ class WorldParticle(Module):
             )
 
             if has_tokenizer:
-                kwargs = dict(
-                    attrs = attrs,
-                    boundary_pos = boundary_pos,
-                    boundary_attrs = boundary_attrs,
-                    pos_rest = pos_rest,
-                    topo_indices = topo_indices,
-                    topo_mask = topo_mask
-                )
-
-                if is_first_pred:
-                    kwargs.update(dict(
-                        spatial_indices = spatial_indices,
-                        spatial_mask = spatial_mask,
-                        boundary_indices = boundary_indices,
-                        boundary_mask = boundary_mask
-                    ))
-
-                step_tokens = self.tokenizer(pos = pred_pos, vel = pred_vel, **kwargs)
+                tokenizer_kwargs = {**base_tokenizer_kwargs, **first_step_kwargs} if is_first_pred else base_tokenizer_kwargs
+                step_tokens = self.tokenizer(pos = pred_pos, vel = pred_vel, **tokenizer_kwargs)
 
             assert exists(step_tokens), 'tokens must be provided if tokenizer is not available'
 
@@ -945,13 +935,17 @@ class WorldParticle(Module):
             # losses
 
             if exists(step_target_pos) and exists(step_target_vel):
+                step_pos_loss = masked_loss(F.mse_loss, curr_pos, step_target_pos)
+                step_vel_loss = masked_loss(F.mse_loss, curr_vel, step_target_vel)
+                step_loss = step_pos_loss + step_vel_loss
 
-                # get target hidden state with stop gradient
-                # only needed for the next latent prediction loss
+                # world model - next latent prediction loss with stop gradient target
 
-                if self.predict_next_latent:
+                step_latent_loss = self.zero
+
+                if self.predict_next_latent and exists(prev_hidden):
                     with torch.no_grad():
-                        target_tokens = self.tokenizer(pos = step_target_pos, vel = step_target_vel, **kwargs) if has_tokenizer else step_tokens
+                        target_tokens = self.tokenizer(pos = step_target_pos, vel = step_target_vel, **base_tokenizer_kwargs) if has_tokenizer else step_tokens
                         _, _, target_hidden = self.corrector(
                             tokens = target_tokens,
                             pos = step_target_pos,
@@ -959,43 +953,20 @@ class WorldParticle(Module):
                             lens = lens
                         )
 
-                # step mse loss
-
-                step_pos_loss = F.mse_loss(curr_pos, step_target_pos, reduction = 'none')
-                step_vel_loss = F.mse_loss(curr_vel, step_target_vel, reduction = 'none')
-
-                mask = None
-                if exists(lens):
-                    mask = lens_to_mask(lens, curr_pos.shape[1])
-
-                step_pos_loss_val = masked_mean(step_pos_loss, mask = mask, dim = (1, 2))
-                step_vel_loss_val = masked_mean(step_vel_loss, mask = mask, dim = (1, 2))
-                
-                step_loss = step_pos_loss_val + step_vel_loss_val
-
-                # world model
-
-                step_latent_loss_val = self.zero
-
-                if self.predict_next_latent and exists(prev_hidden):
                     next_hidden_pred = self.dynamics_model(prev_hidden, step_tokens.detach())
-                    step_latent_loss = F.smooth_l1_loss(next_hidden_pred, target_hidden, reduction = 'none')
-                    step_latent_loss = masked_mean(step_latent_loss, mask = mask, dim = (1, 2))
+                    step_latent_loss = masked_loss(F.smooth_l1_loss, next_hidden_pred, target_hidden)
 
-                    step_latent_loss_val = step_latent_loss
                     step_loss = step_loss + self.next_latent_loss_weight * step_latent_loss
 
                 # maybe curriculum learning
 
                 dynamic_weight = (-cum_loss / self.dynamic_loss_temperature).exp() if self.use_curriculum_learning else 1.
 
-                total_pos_loss = total_pos_loss + step_pos_loss_val.mean()
-                total_vel_loss = total_vel_loss + step_vel_loss_val.mean()
-
-                total_latent_loss = total_latent_loss + step_latent_loss_val.mean()
+                total_pos_loss = total_pos_loss + step_pos_loss.mean()
+                total_vel_loss = total_vel_loss + step_vel_loss.mean()
+                total_latent_loss = total_latent_loss + step_latent_loss.mean()
 
                 total_loss = total_loss + (step_loss * dynamic_weight).mean()
-
                 cum_loss = cum_loss + step_loss.detach()
 
             prev_hidden = curr_hidden
